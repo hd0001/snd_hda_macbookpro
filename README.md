@@ -1,3 +1,7 @@
+> **Fork note:** this branch (`imac19-1-bazzite`) adds a fix for Linux 7.3+ kernels and a
+> guide, build script and PipeWire speaker/EQ script for the 2019 iMac under Bazzite. See
+> [`imac19-1-bazzite/README.md`](imac19-1-bazzite/README.md).
+
 # snd_hda_macbookpro
 
 This is a kernel driver for sound on Macs with Cirrus 8409 HDA chips.

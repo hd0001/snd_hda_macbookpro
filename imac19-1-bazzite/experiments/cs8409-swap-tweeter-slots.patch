@@ -1,0 +1,22 @@
+diff --git a/patch_cirrus/patch_cirrus_real84.h b/patch_cirrus/patch_cirrus_real84.h
+index 635dd9b..96391da 100644
+--- a/patch_cirrus/patch_cirrus_real84.h
++++ b/patch_cirrus/patch_cirrus_real84.h
+@@ -1052,7 +1052,7 @@ static void cs_8409_setup_amps12(struct hda_codec *codec, int amps_enable)
+                 // use reduced volume - from 0xcf to 0x9f - same reduction as for MAXs -24dB (0.5dB steps)
+                 // change channel mapping - make a standard left/right pair
+                 // so 1st 2 channels are tweeters, 2nd 2 channels are woofers
+-                cs_8409_setup_amp_tas576(codec, 0xd8, 0xcf, 0x00, amps_enable);
++                cs_8409_setup_amp_tas576(codec, 0xd8, 0xcf, 0x01, amps_enable);
+                 cs_8409_setup_amp_tas576(codec, 0xda, 0xcf, 0x02, amps_enable);
+                 // use reduced volume - from 0xcf to 0x9f - same reduction as for MAXs -24dB (0.5dB steps)
+                 //cs_8409_setup_amp_tas576(codec, 0xd8, 0x9f, 0x00, amps_enable);
+@@ -1205,7 +1205,7 @@ static void cs_8409_setup_amps34(struct hda_codec *codec, int amps_enable)
+                 // use reduced volume - from 0x48 to 0x80 - same reduction as for MAXs -24dB
+                 // change channel mapping - make a standard left/right pair
+                 // so 1st 2 channels are tweeters, 2nd 2 channels are woofers
+-                cs_8409_setup_amp_tas576(codec, 0xdc, 0xcf, 0x01, amps_enable);
++                cs_8409_setup_amp_tas576(codec, 0xdc, 0xcf, 0x00, amps_enable);
+                 cs_8409_setup_amp_tas576(codec, 0xde, 0xcf, 0x03, amps_enable);
+                 // use reduced volume - from 0xcf to 0x9f - same reduction as for MAXs -24dB (0.5dB steps)
+                 //cs_8409_setup_amp_tas576(codec, 0xdc, 0x9f, 0x01, amps_enable);
