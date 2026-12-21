@@ -54,7 +54,7 @@ rpm-ostree status                      # note the kernel version
 uname -r
 # kernel-devel for the running kernel must be installed (layered or already present)
 brew install gpatch                    # if `patch` is missing
-git clone -b imac19-1-bazzite https://github.com/<your-account>/snd_hda_macbookpro
+git clone -b imac19-1-bazzite https://github.com/hd0001/snd_hda_macbookpro
 cd snd_hda_macbookpro
 bash imac19-1-bazzite/build.sh
 ```
