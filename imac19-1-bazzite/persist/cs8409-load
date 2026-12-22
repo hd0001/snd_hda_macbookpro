@@ -14,8 +14,9 @@ KVER=$(uname -r)
 DIR=${CS8409_DIR:-/var/lib/cs8409}
 KO=$DIR/$KVER/snd-hda-codec-cs8409.ko
 
+RUNF=${CS8409_RUN:-/run}/cs8409-loaded   # marker that "cs8409-ctl status" reads
 log() { logger -t cs8409-load "$*" 2>/dev/null; echo "cs8409-load: $*" >&2; }
-stock() { log "$1: loading the stock driver"; exec modprobe --ignore-install snd_hda_codec_cs8409; }
+stock() { log "$1: loading the stock driver"; rm -f "$RUNF"; exec modprobe --ignore-install snd_hda_codec_cs8409; }
 
 # already loaded (patched or stock): nothing to do
 if grep -q '^snd_hda_codec_cs8409 ' "${CS8409_PROC_MODULES:-/proc/modules}" 2>/dev/null; then
@@ -33,6 +34,7 @@ for dep in $(modinfo -F depends "$KO" 2>/dev/null | tr ',' ' '); do
 done
 
 if insmod "$KO"; then
+  echo "$KO" > "$RUNF" 2>/dev/null
   log "loaded patched module for $KVER"
   exit 0
 fi

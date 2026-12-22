@@ -27,6 +27,7 @@ BUILT=$ROOT/build/hda/codecs/cirrus/snd-hda-codec-cs8409.ko
 USER_BIN=$HOME/.local/bin
 USER_UNITS=$HOME/.config/systemd/user
 CODEC=${CS8409_CODEC:-hdaudioC0D0}
+RUNF=$D/run/cs8409-loaded      # written by cs8409-load and "swap" when the patched module is loaded
 AUDIO_UNITS="pipewire.socket pipewire-pulse.socket pipewire pipewire-pulse wireplumber"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -99,9 +100,11 @@ cmd_swap() {
   if [ -e "/sys/bus/hdaudio/drivers/snd_hda_codec_cs8409/$CODEC" ]; then
     echo "$CODEC" | $SUDO tee /sys/bus/hdaudio/drivers/snd_hda_codec_cs8409/unbind >/dev/null
   fi
+  $SUDO rm -f "$RUNF"
   if grep -q '^snd_hda_codec_cs8409 ' /proc/modules; then $SUDO rmmod snd_hda_codec_cs8409; fi
   for dep in $(modinfo -F depends "$ko" | tr ',' ' '); do $SUDO modprobe -q "$dep" || true; done
   $SUDO insmod "$ko"
+  echo "$ko" | $SUDO tee "$RUNF" >/dev/null
   say "starting audio"
   trap - EXIT
   restart_audio
@@ -127,11 +130,9 @@ cmd_status() {
     echo "module for kernel: MISSING (run: cs8409-ctl rebuild). Installed for: $(ls "$STATE" 2>/dev/null | tr '\n' ' ')"
   fi
   [ -f "$LOADER" ] && [ -f "$MODCONF" ] && echo "boot hook:         installed" || echo "boot hook:         not installed (run: cs8409-ctl install)"
-  if [ -d /sys/module/snd_hda_codec_cs8409 ]; then
-    local loaded; loaded=$(cat /sys/module/snd_hda_codec_cs8409/srcversion 2>/dev/null || true)
-    local mine; mine=$(modinfo -F srcversion "$ko" 2>/dev/null || true)
-    if [ -n "$mine" ] && [ "$loaded" = "$mine" ]; then echo "loaded driver:     PATCHED (matches the installed module)"
-    else echo "loaded driver:     stock or a different build (speakers are probably silent)"; fi
+  if grep -q '^snd_hda_codec_cs8409 ' /proc/modules; then
+    if [ -f "$RUNF" ]; then echo "loaded driver:     PATCHED ($(cat "$RUNF"))"
+    else echo "loaded driver:     stock, or patched but loaded outside this tool (speakers are probably silent if stock)"; fi
   else
     echo "loaded driver:     none"
   fi
