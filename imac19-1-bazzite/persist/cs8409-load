@@ -16,7 +16,9 @@ KVER=$(uname -r)
 DIR=${CS8409_DIR:-/etc/cs8409}
 KO=$DIR/$KVER/snd-hda-codec-cs8409.ko
 
-log() { logger -t cs8409-load "$*" 2>/dev/null; [ -t 2 ] && echo "cs8409-load: $*" >&2; return 0; }
+# logger can be denied by SELinux when we run from systemd-modules-load; fall back to stderr, which
+# that service captures into the journal
+log() { logger -t cs8409-load "$*" 2>/dev/null || echo "cs8409-load: $*" >&2; [ -t 2 ] && echo "cs8409-load: $*" >&2; return 0; }
 stock() { log "$1: loading the stock driver"; exec modprobe --ignore-install snd_hda_codec_cs8409; }
 
 # already loaded (patched or stock): nothing to do
