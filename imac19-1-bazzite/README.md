@@ -110,16 +110,24 @@ bash imac19-1-bazzite/persist/cs8409-ctl status     # check everything
 
 What `install` sets up:
 
-- **The module**, copied to `/var/lib/cs8409/<kernel version>/` (a separate copy per kernel).
-- **A modprobe hook**, `/etc/modprobe.d/cs8409-apple.conf` with `install snd_hda_codec_cs8409 /usr/local/sbin/cs8409-load`.
+- **The module**, copied to `/etc/cs8409/<kernel version>/` (a separate copy per kernel).
+- **A modprobe hook**, `/etc/modprobe.d/cs8409-apple.conf` with `install snd_hda_codec_cs8409 /etc/cs8409/cs8409-load`.
   When the kernel asks for the stock Cirrus codec driver, `cs8409-load` loads the patched module for the running
   kernel instead. If there isn't one, its vermagic is wrong or loading fails, it loads the stock driver, so a
   kernel update can't leave the machine without a codec driver (the speakers are just silent). Look at
   `journalctl -t cs8409-load -b` to see what it did.
+- **An early load**, `/etc/modules-load.d/cs8409.conf`, so the patched driver is in memory long before the codec
+  is probed.
+- **Why `/etc`:** on Bazzite `/usr/local` and `/var` are not mounted yet when the kernel first asks for the codec
+  driver. With the hook under `/usr/local` that first request fails, the kernel falls back to the generic HDA
+  driver, and a module that loads a moment later can no longer take the codec: the generic driver stays bound
+  (`aplay -l` shows "Generic Analog", silent speakers). On this kernel neither `bind`, a module reload nor
+  `echo 1 > /sys/class/sound/hwC0D0/reconfig` hands the codec back; only a reboot does. So the driver has to be
+  loadable from the very start of boot.
 - **A login service**, `cs8409-audio.service` (a systemd user unit), which at every login re-applies the Pro Audio
   profile, sets the hardware `PCM` control to 99% and the Pro sink to full volume, and makes `imac_speakers` the
   default sink. It never changes the `imac_speakers` volume.
-- SELinux: the module is labelled `modules_object_t` so `modprobe` may load it. If the hook ever logs an
+- SELinux: the module is labelled `modules_object_t` and the hook `bin_t` so `modprobe` and `systemd-modules-load` may use them. If the hook ever logs an
   "insmod failed" message, check `sudo ausearch -m avc -ts boot | grep cs8409`.
 
 After a kernel update (`rpm-ostree upgrade` and a reboot), the speakers are silent until:

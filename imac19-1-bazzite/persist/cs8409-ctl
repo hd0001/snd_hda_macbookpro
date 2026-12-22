@@ -20,16 +20,16 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 D=${DESTDIR:-}
 KVER=${UNAME:-$(uname -r)}
-STATE=$D/var/lib/cs8409
-LOADER=$D/usr/local/sbin/cs8409-load
-BINDER=$D/usr/local/sbin/cs8409-bind
-BINDUNIT=$D/etc/systemd/system/cs8409-bind.service
+STATE=$D/etc/cs8409
+LOADER=$STATE/cs8409-load
+OLD_LOADER=$D/usr/local/sbin/cs8409-load
+OLD_STATE=$D/var/lib/cs8409
+MODLOAD=$D/etc/modules-load.d/cs8409.conf
 MODCONF=$D/etc/modprobe.d/cs8409-apple.conf
 BUILT=$ROOT/build/hda/codecs/cirrus/snd-hda-codec-cs8409.ko
 USER_BIN=$HOME/.local/bin
 USER_UNITS=$HOME/.config/systemd/user
 CODEC=${CS8409_CODEC:-hdaudioC0D0}
-RUNF=$D/run/cs8409-loaded      # written by cs8409-load and "swap" when the patched module is loaded
 AUDIO_UNITS="pipewire.socket pipewire-pulse.socket pipewire pipewire-pulse wireplumber"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -40,16 +40,20 @@ SUDO=sudo; [ -n "$D" ] && SUDO=""
 
 vermagic_of() { modinfo -F vermagic "$1" 2>/dev/null | cut -d' ' -f1; }
 
-label() {  # make the module loadable by modprobe under SELinux
+label() {  # SELinux: the module must be modules_object_t and the hook script bin_t (so modprobe may use them)
   [ -n "$D" ] && return 0
   if command -v semanage >/dev/null 2>&1; then
-    $SUDO semanage fcontext -a -t modules_object_t '/var/lib/cs8409(/.*)?' 2>/dev/null || \
-      $SUDO semanage fcontext -m -t modules_object_t '/var/lib/cs8409(/.*)?' 2>/dev/null || true
-    $SUDO restorecon -R /var/lib/cs8409 2>/dev/null || true
+    for rule in "modules_object_t:/etc/cs8409/[^/]+/.*\.ko" "bin_t:/etc/cs8409/cs8409-load"; do
+      t=${rule%%:*}; path=${rule#*:}
+      $SUDO semanage fcontext -a -t "$t" "$path" 2>/dev/null || $SUDO semanage fcontext -m -t "$t" "$path" 2>/dev/null || true
+    done
+    $SUDO restorecon -R /etc/cs8409 2>/dev/null || true
   else
-    $SUDO chcon -R -t modules_object_t /var/lib/cs8409 2>/dev/null || true
+    $SUDO chcon -R -t modules_object_t /etc/cs8409 2>/dev/null || true
+    $SUDO chcon -t bin_t /etc/cs8409/cs8409-load 2>/dev/null || true
   fi
 }
+
 
 cmd_build() {
   say "building for kernel $KVER"
@@ -60,22 +64,26 @@ cmd_install() {
   [ -f "$BUILT" ] || die "not built yet: run 'cs8409-ctl build' first"
   local vm; vm=$(vermagic_of "$BUILT")
   [ "$vm" = "$KVER" ] || die "built module is for '$vm', running kernel is '$KVER': run 'cs8409-ctl build' again"
-  say "installing module for $KVER into /var/lib/cs8409 (needs sudo)"
+  say "installing module for $KVER into /etc/cs8409 (needs sudo; /etc is mounted early enough for boot)"
   $SUDO install -d -m 0755 "$STATE" "$STATE/$KVER"
   $SUDO install -m 0644 "$BUILT" "$STATE/$KVER/snd-hda-codec-cs8409.ko"
-  label
   say "installing the boot hook"
-  $SUDO install -d -m 0755 "$(dirname "$LOADER")" "$(dirname "$MODCONF")"
+  $SUDO install -d -m 0755 "$(dirname "$MODCONF")" "$(dirname "$MODLOAD")"
   $SUDO install -m 0755 "$HERE/cs8409-load" "$LOADER"
-  say "installing the boot safety net (cs8409-bind.service: rebinds the codec if the generic driver wins the race)"
-  $SUDO install -m 0755 "$HERE/cs8409-bind" "$BINDER"
-  $SUDO install -d -m 0755 "$(dirname "$BINDUNIT")"
-  $SUDO install -m 0644 "$HERE/cs8409-bind.service" "$BINDUNIT"
-  [ -z "$D" ] && { $SUDO systemctl daemon-reload; $SUDO systemctl enable cs8409-bind.service; }
+  label
   printf '%s\n' \
     '# Installed by cs8409-ctl. Loads the patched Apple CS8409 codec driver instead of the stock one,' \
     '# falling back to the stock driver if it cannot (see: journalctl -t cs8409-load).' \
-    'install snd_hda_codec_cs8409 /usr/local/sbin/cs8409-load' | $SUDO tee "$MODCONF" >/dev/null
+    "install snd_hda_codec_cs8409 /etc/cs8409/cs8409-load" | $SUDO tee "$MODCONF" >/dev/null
+  say "loading the driver early at every boot (before the kernel probes the codec)"
+  printf '%s\n' '# Installed by cs8409-ctl: load the patched CS8409 driver before the codec is probed.' \
+    'snd_hda_codec_cs8409' | $SUDO tee "$MODLOAD" >/dev/null
+  # clean up the older layout (/var/lib/cs8409, /usr/local/sbin, cs8409-bind.service) if present
+  if [ -z "$D" ]; then
+    $SUDO systemctl disable cs8409-bind.service 2>/dev/null || true
+    $SUDO rm -f /etc/systemd/system/cs8409-bind.service /usr/local/sbin/cs8409-bind "$OLD_LOADER"
+    $SUDO rm -rf "$OLD_STATE"
+  fi
   say "installing the login service (re-applies the Pro Audio profile, PCM level, default sink)"
   mkdir -p "$USER_BIN" "$USER_UNITS"
   install -m 0755 "$HERE/cs8409-audio-setup" "$USER_BIN/cs8409-audio-setup"
@@ -112,17 +120,15 @@ cmd_swap() {
     say "codec $CODEC is bound to '$cur', unbinding it"
     echo "$CODEC" | $SUDO tee "/sys/bus/hdaudio/drivers/$cur/unbind" >/dev/null
   fi
-  $SUDO rm -f "$RUNF"
   if grep -q '^snd_hda_codec_cs8409 ' /proc/modules; then $SUDO rmmod snd_hda_codec_cs8409; fi
   for dep in $(modinfo -F depends "$ko" | tr ',' ' '); do $SUDO modprobe -q "$dep" || true; done
   $SUDO insmod "$ko"
-  echo "$ko" | $SUDO tee "$RUNF" >/dev/null
   # loading normally binds the unbound codec by itself; if it did not, bind it explicitly
   # (a failure here is the driver's own probe error: read it with "sudo dmesg | tail -30")
   if [ ! -e "/sys/bus/hdaudio/devices/$CODEC/driver" ]; then
     say "codec not bound after load, binding it to snd_hda_codec_cs8409"
     echo "$CODEC" | $SUDO tee /sys/bus/hdaudio/drivers/snd_hda_codec_cs8409/bind >/dev/null || \
-      echo "WARNING: bind failed, check: sudo dmesg | tail -30"
+      echo "WARNING: bind failed. If the kernel already fell back to the generic driver, only a reboot hands the codec back (see README, 'generic driver took the codec')."
   fi
   say "starting audio"
   trap - EXIT
@@ -149,16 +155,15 @@ cmd_status() {
     echo "module for kernel: MISSING (run: cs8409-ctl rebuild). Installed for: $(ls "$STATE" 2>/dev/null | tr '\n' ' ')"
   fi
   [ -f "$LOADER" ] && [ -f "$MODCONF" ] && echo "boot hook:         installed" || echo "boot hook:         not installed (run: cs8409-ctl install)"
-  if [ -f "$BINDER" ] && [ -f "$BINDUNIT" ]; then echo "boot safety net:   $(systemctl is-enabled cs8409-bind.service 2>/dev/null || echo installed)"
-  else echo "boot safety net:   not installed (run: cs8409-ctl install)"; fi
   if grep -q '^snd_hda_codec_cs8409 ' /proc/modules; then
-    if [ -f "$RUNF" ]; then echo "loaded driver:     PATCHED ($(cat "$RUNF"))"
-    else echo "loaded driver:     stock, or patched but loaded outside this tool (speakers are probably silent if stock)"; fi
+    # an out-of-tree module carries the "O" taint flag; the stock one has none
+    if grep -q O /sys/module/snd_hda_codec_cs8409/taint 2>/dev/null; then echo "loaded driver:     PATCHED (out-of-tree module)"
+    else echo "loaded driver:     STOCK (speakers will be silent)"; fi
   else
     echo "loaded driver:     none"
   fi
   grep -E 'Subsystem Id' /proc/asound/card0/codec#0 2>/dev/null | sed 's/^/codec:             /' || true
-  local owner; owner=$(basename "$(readlink -f "/sys/bus/hdaudio/devices/$CODEC/driver" 2>/dev/null)" 2>/dev/null || true)
+  local owner=""; [ -e "/sys/bus/hdaudio/devices/$CODEC/driver" ] && owner=$(basename "$(readlink -f "/sys/bus/hdaudio/devices/$CODEC/driver")")
   echo "codec bound to:    ${owner:-nothing} (should be snd_hda_codec_cs8409)"
   echo "sound card:        $(aplay -l 2>/dev/null | grep -i cs8409 || echo 'no CS8409 card')"
   echo "audio profile:     $(wpctl status 2>/dev/null | grep -oE 'Built-in Audio (Pro|Analog Stereo)' | sort -u | tr '\n' ' ')"
@@ -170,14 +175,12 @@ cmd_status() {
   echo "login service:     $svc"
   echo
   echo "boot-hook log (this boot):"
-  journalctl -t cs8409-load -t cs8409-bind -b --no-pager 2>/dev/null | tail -8 || echo "  (cannot read the journal as this user)"
+  journalctl -t cs8409-load -b --no-pager 2>/dev/null | tail -8 || echo "  (cannot read the journal as this user)"
 }
 
 cmd_uninstall() {
   say "removing the boot hook and services"
-  [ -z "$D" ] && $SUDO systemctl disable cs8409-bind.service 2>/dev/null || true
-  $SUDO rm -f "$MODCONF" "$LOADER" "$BINDER" "$BINDUNIT"
-  [ -z "$D" ] && $SUDO systemctl daemon-reload 2>/dev/null || true
+  $SUDO rm -f "$MODCONF" "$MODLOAD" "$LOADER"
   [ "${1:-}" = "--purge" ] && $SUDO rm -rf "$STATE"
   if [ -z "$D" ]; then
     systemctl --user disable cs8409-audio.service 2>/dev/null || true
@@ -185,7 +188,7 @@ cmd_uninstall() {
   rm -f "$USER_UNITS/cs8409-audio.service" "$USER_BIN/cs8409-audio-setup"
   [ -z "$D" ] && systemctl --user daemon-reload 2>/dev/null || true
   echo "Removed. The stock (silent) driver loads at the next boot; the patched module stays"
-  echo "loaded until then. Modules in /var/lib/cs8409 were $([ "${1:-}" = "--purge" ] && echo deleted || echo kept)."
+  echo "loaded until then. Modules in /etc/cs8409 were $([ "${1:-}" = "--purge" ] && echo deleted || echo kept)."
 }
 
 case "${1:-help}" in
