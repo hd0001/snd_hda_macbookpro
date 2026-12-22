@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# cs8409-ctl: build, install and maintain the patched Apple CS8409 audio driver on Bazzite.
+# Run it as your NORMAL user (it uses sudo for the few steps that need root). Keep the
+# checkout this lives in: "rebuild" needs it after every kernel update.
+#
+#   cs8409-ctl status        what is installed, loaded and configured right now
+#   cs8409-ctl build         build the module for the running kernel (no root)
+#   cs8409-ctl install       install the built module + boot hook + login service
+#   cs8409-ctl swap          swap the patched driver in NOW (stops audio for a moment)
+#   cs8409-ctl rebuild       build + install + swap: the one command after a kernel update
+#   cs8409-ctl fix-audio     re-apply Pro Audio profile, PCM level and default sink now
+#   cs8409-ctl nosleep       block suspend/hibernate (sleep silences the speakers)
+#   cs8409-ctl sleep         allow suspend again
+#   cs8409-ctl uninstall [--purge]   remove the hook and services (--purge also deletes the modules)
+#
+# For testing, DESTDIR=/some/dir installs the system files under that directory, without sudo.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+D=${DESTDIR:-}
+KVER=${UNAME:-$(uname -r)}
+STATE=$D/var/lib/cs8409
+LOADER=$D/usr/local/sbin/cs8409-load
+MODCONF=$D/etc/modprobe.d/cs8409-apple.conf
+BUILT=$ROOT/build/hda/codecs/cirrus/snd-hda-codec-cs8409.ko
+USER_BIN=$HOME/.local/bin
+USER_UNITS=$HOME/.config/systemd/user
+CODEC=${CS8409_CODEC:-hdaudioC0D0}
+AUDIO_UNITS="pipewire.socket pipewire-pulse.socket pipewire pipewire-pulse wireplumber"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+say() { echo "==> $*"; }
+
+[ "$(id -u)" -ne 0 ] || [ -n "$D" ] || die "run this as your normal user, not as root or with sudo"
+SUDO=sudo; [ -n "$D" ] && SUDO=""
+
+vermagic_of() { modinfo -F vermagic "$1" 2>/dev/null | cut -d' ' -f1; }
+
+label() {  # make the module loadable by modprobe under SELinux
+  [ -n "$D" ] && return 0
+  if command -v semanage >/dev/null 2>&1; then
+    $SUDO semanage fcontext -a -t modules_object_t '/var/lib/cs8409(/.*)?' 2>/dev/null || \
+      $SUDO semanage fcontext -m -t modules_object_t '/var/lib/cs8409(/.*)?' 2>/dev/null || true
+    $SUDO restorecon -R /var/lib/cs8409 2>/dev/null || true
+  else
+    $SUDO chcon -R -t modules_object_t /var/lib/cs8409 2>/dev/null || true
+  fi
+}
+
+cmd_build() {
+  say "building for kernel $KVER"
+  bash "$ROOT/imac19-1-bazzite/build.sh"
+}
+
+cmd_install() {
+  [ -f "$BUILT" ] || die "not built yet: run 'cs8409-ctl build' first"
+  local vm; vm=$(vermagic_of "$BUILT")
+  [ "$vm" = "$KVER" ] || die "built module is for '$vm', running kernel is '$KVER': run 'cs8409-ctl build' again"
+  say "installing module for $KVER into /var/lib/cs8409 (needs sudo)"
+  $SUDO install -d -m 0755 "$STATE" "$STATE/$KVER"
+  $SUDO install -m 0644 "$BUILT" "$STATE/$KVER/snd-hda-codec-cs8409.ko"
+  label
+  say "installing the boot hook"
+  $SUDO install -d -m 0755 "$(dirname "$LOADER")" "$(dirname "$MODCONF")"
+  $SUDO install -m 0755 "$HERE/cs8409-load" "$LOADER"
+  printf '%s\n' \
+    '# Installed by cs8409-ctl. Loads the patched Apple CS8409 codec driver instead of the stock one,' \
+    '# falling back to the stock driver if it cannot (see: journalctl -t cs8409-load).' \
+    'install snd_hda_codec_cs8409 /usr/local/sbin/cs8409-load' | $SUDO tee "$MODCONF" >/dev/null
+  say "installing the login service (re-applies the Pro Audio profile, PCM level, default sink)"
+  mkdir -p "$USER_BIN" "$USER_UNITS"
+  install -m 0755 "$HERE/cs8409-audio-setup" "$USER_BIN/cs8409-audio-setup"
+  install -m 0644 "$HERE/cs8409-audio.service" "$USER_UNITS/cs8409-audio.service"
+  if [ -z "$D" ]; then
+    systemctl --user daemon-reload
+    systemctl --user enable cs8409-audio.service
+  fi
+  echo
+  echo "Installed. From the next boot the patched driver loads by itself."
+  echo "To use it now without rebooting:  cs8409-ctl swap"
+  echo "Keep this checkout ($ROOT): 'cs8409-ctl rebuild' needs it after each kernel update."
+}
+
+cmd_swap() {
+  local ko="$STATE/$KVER/snd-hda-codec-cs8409.ko"
+  [ -f "$ko" ] || ko=$BUILT
+  [ -f "$ko" ] || die "no module for $KVER: run 'cs8409-ctl build' (and 'install')"
+  [ "$(vermagic_of "$ko")" = "$KVER" ] || die "module '$ko' does not match kernel $KVER"
+  say "swapping the codec driver using $ko"
+  say "stopping audio"
+  restart_audio() { systemctl --user start $AUDIO_UNITS 2>/dev/null || true; }
+  trap restart_audio EXIT
+  systemctl --user stop $AUDIO_UNITS
+  if $SUDO fuser /dev/snd/* >/dev/null 2>&1; then
+    $SUDO fuser -v /dev/snd/* || true
+    die "something still has the sound card open (listed above). Close it and try again"
+  fi
+  if [ -e "/sys/bus/hdaudio/drivers/snd_hda_codec_cs8409/$CODEC" ]; then
+    echo "$CODEC" | $SUDO tee /sys/bus/hdaudio/drivers/snd_hda_codec_cs8409/unbind >/dev/null
+  fi
+  if grep -q '^snd_hda_codec_cs8409 ' /proc/modules; then $SUDO rmmod snd_hda_codec_cs8409; fi
+  for dep in $(modinfo -F depends "$ko" | tr ',' ' '); do $SUDO modprobe -q "$dep" || true; done
+  $SUDO insmod "$ko"
+  say "starting audio"
+  trap - EXIT
+  restart_audio
+  sleep 5
+  "$HERE/cs8409-audio-setup" || true
+  echo
+  grep -E 'Subsystem Id' /proc/asound/card0/codec#0 2>/dev/null || true
+  aplay -l 2>/dev/null | grep -i cs8409 || echo "WARNING: no CS8409 sound card visible (check: sudo dmesg | tail)"
+}
+
+cmd_rebuild() {
+  cmd_build
+  cmd_install
+  [ "${1:-}" = "--no-swap" ] || cmd_swap
+}
+
+cmd_status() {
+  echo "kernel:            $KVER"
+  local ko="$STATE/$KVER/snd-hda-codec-cs8409.ko"
+  if [ -f "$ko" ]; then
+    echo "module for kernel: installed ($(vermagic_of "$ko") vermagic)"
+  else
+    echo "module for kernel: MISSING (run: cs8409-ctl rebuild). Installed for: $(ls "$STATE" 2>/dev/null | tr '\n' ' ')"
+  fi
+  [ -f "$LOADER" ] && [ -f "$MODCONF" ] && echo "boot hook:         installed" || echo "boot hook:         not installed (run: cs8409-ctl install)"
+  if [ -d /sys/module/snd_hda_codec_cs8409 ]; then
+    local loaded; loaded=$(cat /sys/module/snd_hda_codec_cs8409/srcversion 2>/dev/null || true)
+    local mine; mine=$(modinfo -F srcversion "$ko" 2>/dev/null || true)
+    if [ -n "$mine" ] && [ "$loaded" = "$mine" ]; then echo "loaded driver:     PATCHED (matches the installed module)"
+    else echo "loaded driver:     stock or a different build (speakers are probably silent)"; fi
+  else
+    echo "loaded driver:     none"
+  fi
+  grep -E 'Subsystem Id' /proc/asound/card0/codec#0 2>/dev/null | sed 's/^/codec:             /' || true
+  echo "sound card:        $(aplay -l 2>/dev/null | grep -i cs8409 || echo 'no CS8409 card')"
+  echo "audio profile:     $(wpctl status 2>/dev/null | grep -oE 'Built-in Audio (Pro|Analog Stereo)' | sort -u | tr '\n' ' ')"
+  echo "default sink:      $(pactl info 2>/dev/null | sed -n 's/^Default Sink: //p')"
+  echo "PCM level:         $(amixer -c 0 sget PCM 2>/dev/null | grep -m1 'Front Left:' | sed 's/^ *//' || true)"
+  echo "suspend:           $(systemctl is-enabled suspend.target 2>/dev/null || true)  (masked = blocked, good for this driver)"
+  local svc; svc=$(systemctl --user is-enabled cs8409-audio.service 2>/dev/null || true)
+  case "$svc" in enabled) ;; *) svc="not installed" ;; esac
+  echo "login service:     $svc"
+  echo
+  echo "boot-hook log (this boot):"
+  journalctl -t cs8409-load -b --no-pager 2>/dev/null | tail -5 || echo "  (cannot read the journal as this user)"
+}
+
+cmd_uninstall() {
+  say "removing the boot hook and services"
+  $SUDO rm -f "$MODCONF" "$LOADER"
+  [ "${1:-}" = "--purge" ] && $SUDO rm -rf "$STATE"
+  if [ -z "$D" ]; then
+    systemctl --user disable cs8409-audio.service 2>/dev/null || true
+  fi
+  rm -f "$USER_UNITS/cs8409-audio.service" "$USER_BIN/cs8409-audio-setup"
+  [ -z "$D" ] && systemctl --user daemon-reload 2>/dev/null || true
+  echo "Removed. The stock (silent) driver loads at the next boot; the patched module stays"
+  echo "loaded until then. Modules in /var/lib/cs8409 were $([ "${1:-}" = "--purge" ] && echo deleted || echo kept)."
+}
+
+case "${1:-help}" in
+  status)    cmd_status ;;
+  build)     cmd_build ;;
+  install)   cmd_install ;;
+  swap)      cmd_swap ;;
+  rebuild)   shift; cmd_rebuild "${1:-}" ;;
+  fix-audio) "$HERE/cs8409-audio-setup" ;;
+  nosleep)   $SUDO systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target ;;
+  sleep)     $SUDO systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target ;;
+  uninstall) shift; cmd_uninstall "${1:-}" ;;
+  *)         sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+esac

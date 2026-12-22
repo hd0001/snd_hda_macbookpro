@@ -1,0 +1,39 @@
+#!/bin/sh
+# modprobe "install" hook for snd_hda_codec_cs8409 (installed as /usr/local/sbin/cs8409-load
+# and referenced from /etc/modprobe.d/cs8409-apple.conf by "cs8409-ctl install").
+#
+# Whenever the kernel or udev asks for the stock Cirrus codec driver, this loads the
+# patched module built for the RUNNING kernel instead. If anything is wrong (no module for
+# this kernel, wrong vermagic, insmod fails) it falls back to the stock driver, so a kernel
+# update can never leave the machine without a codec driver. The speakers are then silent
+# until "cs8409-ctl rebuild" has been run for the new kernel.
+#
+# Everything it does is logged: journalctl -t cs8409-load
+PATH=${CS8409_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
+KVER=$(uname -r)
+DIR=${CS8409_DIR:-/var/lib/cs8409}
+KO=$DIR/$KVER/snd-hda-codec-cs8409.ko
+
+log() { logger -t cs8409-load "$*" 2>/dev/null; echo "cs8409-load: $*" >&2; }
+stock() { log "$1: loading the stock driver"; exec modprobe --ignore-install snd_hda_codec_cs8409; }
+
+# already loaded (patched or stock): nothing to do
+if grep -q '^snd_hda_codec_cs8409 ' "${CS8409_PROC_MODULES:-/proc/modules}" 2>/dev/null; then
+  exit 0
+fi
+
+[ -f "$KO" ] || stock "no patched module for kernel $KVER ($KO)"
+
+VM=$(modinfo -F vermagic "$KO" 2>/dev/null | cut -d' ' -f1)
+[ "$VM" = "$KVER" ] || stock "vermagic '$VM' does not match kernel '$KVER'"
+
+# the patched module needs the same helper modules as the stock one
+for dep in $(modinfo -F depends "$KO" 2>/dev/null | tr ',' ' '); do
+  modprobe -q "$dep" 2>/dev/null || log "warning: could not load dependency $dep"
+done
+
+if insmod "$KO"; then
+  log "loaded patched module for $KVER"
+  exit 0
+fi
+stock "insmod of $KO failed"

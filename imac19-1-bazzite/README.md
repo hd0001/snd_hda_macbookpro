@@ -42,7 +42,9 @@ full-range signal. That sounds thin and harsh, and there is no hardware volume c
    checkout. It installs nothing and needs no root.
 3. **`imac19-1-bazzite/make-imac-speakers.sh`**: generates a PipeWire filter-chain config
    (crossover, EQ, per-driver trims, layout options).
-4. **`imac19-1-bazzite/experiments/cs8409-swap-tweeter-slots.patch`**: the diagnostic patch
+4. **`imac19-1-bazzite/persist/`**: `cs8409-ctl` and helpers to load the patched module at boot, rebuild it
+   after kernel updates, and re-apply the audio settings at login (see "Making it permanent").
+5. **`imac19-1-bazzite/experiments/cs8409-swap-tweeter-slots.patch`**: the diagnostic patch
    described under "The left tweeter" below. You do not need it.
 
 ## 1. Build
@@ -67,7 +69,7 @@ it must match `uname -r`.
 If the build fails with errors about `jacktbl`, the kernel headers differ from what the
 Makefile detection expects: please open an issue with the kernel version and error.
 
-## 2. Load it (not persistent yet)
+## 2. Load it by hand (until you do the permanent install below)
 
 Reloading `snd_hda_intel` resets the audio controller, and that **loses the Apple subsystem ID
 the firmware sets at power-on** (the codec reverts to `0x10138409` and no card appears until
@@ -91,9 +93,57 @@ aplay -l                                                      # card 0 should sh
 
 Adjust the unit names if your setup differs. Check `dmesg | tail` for I²C or amplifier errors.
 
-**This does not survive a reboot or a kernel update.** After a reboot the stock (silent) driver
-loads again and you repeat the swap; after a kernel update you must rebuild. Making the module
-load automatically at boot on an immutable system is **not solved yet** (see "Open problems").
+The manual swap does not survive a reboot. For the permanent version, see "Making it permanent"
+below, which loads the patched module at boot by itself.
+
+## Making it permanent (boot, kernel updates, login)
+
+`persist/cs8409-ctl` is one tool for all of this. Run it as your normal user (it asks for sudo
+for the few steps that need root), from a checkout you intend to keep (not Downloads):
+
+```bash
+bash imac19-1-bazzite/persist/cs8409-ctl build      # build for the running kernel
+bash imac19-1-bazzite/persist/cs8409-ctl install    # install module, boot hook, login service
+bash imac19-1-bazzite/persist/cs8409-ctl swap       # use it now, without rebooting
+bash imac19-1-bazzite/persist/cs8409-ctl status     # check everything
+```
+
+What `install` sets up:
+
+- **The module**, copied to `/var/lib/cs8409/<kernel version>/` (a separate copy per kernel).
+- **A modprobe hook**, `/etc/modprobe.d/cs8409-apple.conf` with `install snd_hda_codec_cs8409 /usr/local/sbin/cs8409-load`.
+  When the kernel asks for the stock Cirrus codec driver, `cs8409-load` loads the patched module for the running
+  kernel instead. If there isn't one, its vermagic is wrong or loading fails, it loads the stock driver, so a
+  kernel update can't leave the machine without a codec driver (the speakers are just silent). Look at
+  `journalctl -t cs8409-load -b` to see what it did.
+- **A login service**, `cs8409-audio.service` (a systemd user unit), which at every login re-applies the Pro Audio
+  profile, sets the hardware `PCM` control to 99% and the Pro sink to full volume, and makes `imac_speakers` the
+  default sink. It never changes the `imac_speakers` volume.
+- SELinux: the module is labelled `modules_object_t` so `modprobe` may load it. If the hook ever logs an
+  "insmod failed" message, check `sudo ausearch -m avc -ts boot | grep cs8409`.
+
+After a kernel update (`rpm-ostree upgrade` and a reboot), the speakers are silent until:
+
+```bash
+bash imac19-1-bazzite/persist/cs8409-ctl rebuild    # build + install + swap, no reboot needed
+```
+
+Other commands: `fix-audio` (re-apply the profile, PCM level and default sink now), `nosleep` / `sleep`
+(block or allow suspend, see below), `uninstall [--purge]`.
+
+`rebuild` needs the kernel headers for the running kernel, `gcc`, `make`, `patch` (or `gpatch` from brew) and
+internet access, as the manual build does.
+
+### Suspend breaks the speakers
+
+The first working setup went silent after the iMac suspended and woke up, even though PipeWire, the card, the
+profile and the hardware pointer all looked normal. The driver's own notes say sleep is untested, and
+nothing re-initialises the amplifiers on wake. Until that is handled, block suspend with
+`cs8409-ctl nosleep` (it masks the sleep targets; `cs8409-ctl sleep` undoes it).
+
+If it goes silent after a wake, `cs8409-ctl swap` re-runs the amplifier setup and probably restores sound
+without a reboot: unbinding only the codec driver should keep the codec's cached subsystem ID. That is
+not confirmed yet.
 
 ## 3. Set up the speakers
 
@@ -182,11 +232,13 @@ By default the script therefore mutes channel 0. If your iMac is healthy, use `L
 
 ## Open problems
 
-- **Persistence.** The patched module is not loaded at boot. On an immutable system the idea is
-  an `install snd_hda_codec_cs8409 ...` rule in `/etc/modprobe.d/` that loads a `.ko` kept under
-  `/var/lib`, with a fallback to the stock module. SELinux labelling, dependency loading and the
-  boot-time ordering with the controller reset are unchecked.
-- **Kernel updates.** The `.ko` has to be rebuilt for every new kernel.
+- **Persistence.** The boot hook, per-kernel modules and login service are written and their logic tested with
+  stubs, but not yet confirmed on real hardware across a reboot. If the hook does not take effect, `cs8409-ctl swap`
+  still works as before. Possible reasons: audio drivers loaded from the initramfs (where `/etc/modprobe.d` is
+  not applied), or SELinux refusing to load the module.
+- **Kernel updates.** The `.ko` has to be rebuilt for every new kernel (`cs8409-ctl rebuild`). It is not automatic:
+  an automatic rebuild at boot would need network and the brew `gpatch` in a system service.
+- **Suspend.** Silences the speakers; see above.
 - **Microphone.** Input is incomplete upstream (`BAD INPUT MUX MATCH!!` in the log).
 - **Hardware volume.** There is none; the PipeWire filter chain provides the level control.
 

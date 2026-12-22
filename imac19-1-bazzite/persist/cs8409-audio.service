@@ -1,0 +1,13 @@
+[Unit]
+Description=iMac speakers: Pro Audio profile, PCM level and default sink
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/cs8409-audio-setup
+# the script waits for the card, so give it room
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

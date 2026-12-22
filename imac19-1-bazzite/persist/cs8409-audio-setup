@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Re-applies the sound settings that keep getting lost: the card's Pro Audio profile, the
+# hardware PCM level, the Pro sink volume and imac_speakers as the default sink.
+# Safe to run any time (idempotent). Installed as ~/.local/bin/cs8409-audio-setup and run at
+# every login by the user service cs8409-audio.service; "cs8409-ctl fix-audio" runs it by hand.
+#
+# It does NOT change the imac_speakers volume, so your volume setting is left alone.
+set -u
+
+CARD=${CS8409_CARD:-alsa_card.pci-0000_00_1f.3}
+SINK=${CS8409_SINK:-alsa_output.pci-0000_00_1f.3.pro-output-0}
+log() { echo "cs8409-audio-setup: $*"; logger -t cs8409-audio-setup "$*" 2>/dev/null || true; }
+
+# 1. wait for the sound card to show up in PipeWire (up to 40 s)
+for _ in $(seq 40); do
+  pactl list short cards 2>/dev/null | grep -q "$CARD" && break
+  sleep 1
+done
+pactl list short cards 2>/dev/null | grep -q "$CARD" || { log "card $CARD not found, nothing to do"; exit 0; }
+
+# 2. Pro Audio profile (needed for the four-channel sink)
+profile() { pactl list cards | awk -v c="$CARD" '$1=="Name:"{on=($2==c)} on && /Active Profile:/{print $3; exit}'; }
+if [ "$(profile)" != "pro-audio" ]; then
+  log "profile is '$(profile)', switching to pro-audio"
+  pactl set-card-profile "$CARD" pro-audio
+  sleep 3
+fi
+
+# 3. hardware PCM level (only meaningful once the Apple driver is active)
+CARDNUM=$(aplay -l 2>/dev/null | awk '/CS8409/{gsub(":","",$2); print $2; exit}')
+if [ -n "${CARDNUM:-}" ]; then
+  amixer -q -c "$CARDNUM" sset PCM 99% unmute 2>/dev/null && log "PCM set to 99% on card $CARDNUM"
+else
+  log "no CS8409 card found: the patched driver is probably not loaded (try: cs8409-ctl status)"
+fi
+
+# 4. Pro sink at full volume (the imac_speakers volume is the real control)
+for _ in $(seq 20); do
+  pactl list short sinks 2>/dev/null | grep -q "$SINK" && break
+  sleep 1
+done
+pactl set-sink-volume "$SINK" 100% 2>/dev/null || log "could not set the volume of $SINK"
+
+# 5. imac_speakers as the default sink (only if the filter chain is configured)
+ID=""
+for _ in $(seq 20); do
+  ID=$(wpctl status 2>/dev/null | grep -E '[0-9]+\. imac_speakers +\[' | sed -E 's/.*[^0-9]([0-9]+)\. imac_speakers.*/\1/' | head -1)
+  [ -n "$ID" ] && break
+  sleep 1
+done
+if [ -n "$ID" ]; then
+  wpctl set-default "$ID" && log "default sink set to imac_speakers (id $ID)"
+else
+  log "imac_speakers not found (run make-imac-speakers.sh first); default sink unchanged"
+fi
+exit 0
