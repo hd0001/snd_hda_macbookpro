@@ -22,6 +22,8 @@ D=${DESTDIR:-}
 KVER=${UNAME:-$(uname -r)}
 STATE=$D/var/lib/cs8409
 LOADER=$D/usr/local/sbin/cs8409-load
+BINDER=$D/usr/local/sbin/cs8409-bind
+BINDUNIT=$D/etc/systemd/system/cs8409-bind.service
 MODCONF=$D/etc/modprobe.d/cs8409-apple.conf
 BUILT=$ROOT/build/hda/codecs/cirrus/snd-hda-codec-cs8409.ko
 USER_BIN=$HOME/.local/bin
@@ -65,6 +67,11 @@ cmd_install() {
   say "installing the boot hook"
   $SUDO install -d -m 0755 "$(dirname "$LOADER")" "$(dirname "$MODCONF")"
   $SUDO install -m 0755 "$HERE/cs8409-load" "$LOADER"
+  say "installing the boot safety net (cs8409-bind.service: rebinds the codec if the generic driver wins the race)"
+  $SUDO install -m 0755 "$HERE/cs8409-bind" "$BINDER"
+  $SUDO install -d -m 0755 "$(dirname "$BINDUNIT")"
+  $SUDO install -m 0644 "$HERE/cs8409-bind.service" "$BINDUNIT"
+  [ -z "$D" ] && { $SUDO systemctl daemon-reload; $SUDO systemctl enable cs8409-bind.service; }
   printf '%s\n' \
     '# Installed by cs8409-ctl. Loads the patched Apple CS8409 codec driver instead of the stock one,' \
     '# falling back to the stock driver if it cannot (see: journalctl -t cs8409-load).' \
@@ -142,6 +149,8 @@ cmd_status() {
     echo "module for kernel: MISSING (run: cs8409-ctl rebuild). Installed for: $(ls "$STATE" 2>/dev/null | tr '\n' ' ')"
   fi
   [ -f "$LOADER" ] && [ -f "$MODCONF" ] && echo "boot hook:         installed" || echo "boot hook:         not installed (run: cs8409-ctl install)"
+  if [ -f "$BINDER" ] && [ -f "$BINDUNIT" ]; then echo "boot safety net:   $(systemctl is-enabled cs8409-bind.service 2>/dev/null || echo installed)"
+  else echo "boot safety net:   not installed (run: cs8409-ctl install)"; fi
   if grep -q '^snd_hda_codec_cs8409 ' /proc/modules; then
     if [ -f "$RUNF" ]; then echo "loaded driver:     PATCHED ($(cat "$RUNF"))"
     else echo "loaded driver:     stock, or patched but loaded outside this tool (speakers are probably silent if stock)"; fi
@@ -161,12 +170,14 @@ cmd_status() {
   echo "login service:     $svc"
   echo
   echo "boot-hook log (this boot):"
-  journalctl -t cs8409-load -b --no-pager 2>/dev/null | tail -5 || echo "  (cannot read the journal as this user)"
+  journalctl -t cs8409-load -t cs8409-bind -b --no-pager 2>/dev/null | tail -8 || echo "  (cannot read the journal as this user)"
 }
 
 cmd_uninstall() {
   say "removing the boot hook and services"
-  $SUDO rm -f "$MODCONF" "$LOADER"
+  [ -z "$D" ] && $SUDO systemctl disable cs8409-bind.service 2>/dev/null || true
+  $SUDO rm -f "$MODCONF" "$LOADER" "$BINDER" "$BINDUNIT"
+  [ -z "$D" ] && $SUDO systemctl daemon-reload 2>/dev/null || true
   [ "${1:-}" = "--purge" ] && $SUDO rm -rf "$STATE"
   if [ -z "$D" ]; then
     systemctl --user disable cs8409-audio.service 2>/dev/null || true
