@@ -97,14 +97,26 @@ cmd_swap() {
     $SUDO fuser -v /dev/snd/* || true
     die "something still has the sound card open (listed above). Close it and try again"
   fi
-  if [ -e "/sys/bus/hdaudio/drivers/snd_hda_codec_cs8409/$CODEC" ]; then
-    echo "$CODEC" | $SUDO tee /sys/bus/hdaudio/drivers/snd_hda_codec_cs8409/unbind >/dev/null
+  # unbind whichever driver currently owns the codec: the stock/patched cs8409 driver, or the
+  # generic HDA driver, which takes over when the cs8409 driver fails to probe at boot
+  local cur=""
+  [ -e "/sys/bus/hdaudio/devices/$CODEC/driver" ] && cur=$(basename "$(readlink -f "/sys/bus/hdaudio/devices/$CODEC/driver")")
+  if [ -n "$cur" ]; then
+    say "codec $CODEC is bound to '$cur', unbinding it"
+    echo "$CODEC" | $SUDO tee "/sys/bus/hdaudio/drivers/$cur/unbind" >/dev/null
   fi
   $SUDO rm -f "$RUNF"
   if grep -q '^snd_hda_codec_cs8409 ' /proc/modules; then $SUDO rmmod snd_hda_codec_cs8409; fi
   for dep in $(modinfo -F depends "$ko" | tr ',' ' '); do $SUDO modprobe -q "$dep" || true; done
   $SUDO insmod "$ko"
   echo "$ko" | $SUDO tee "$RUNF" >/dev/null
+  # loading normally binds the unbound codec by itself; if it did not, bind it explicitly
+  # (a failure here is the driver's own probe error: read it with "sudo dmesg | tail -30")
+  if [ ! -e "/sys/bus/hdaudio/devices/$CODEC/driver" ]; then
+    say "codec not bound after load, binding it to snd_hda_codec_cs8409"
+    echo "$CODEC" | $SUDO tee /sys/bus/hdaudio/drivers/snd_hda_codec_cs8409/bind >/dev/null || \
+      echo "WARNING: bind failed, check: sudo dmesg | tail -30"
+  fi
   say "starting audio"
   trap - EXIT
   restart_audio
@@ -137,6 +149,8 @@ cmd_status() {
     echo "loaded driver:     none"
   fi
   grep -E 'Subsystem Id' /proc/asound/card0/codec#0 2>/dev/null | sed 's/^/codec:             /' || true
+  local owner; owner=$(basename "$(readlink -f "/sys/bus/hdaudio/devices/$CODEC/driver" 2>/dev/null)" 2>/dev/null || true)
+  echo "codec bound to:    ${owner:-nothing} (should be snd_hda_codec_cs8409)"
   echo "sound card:        $(aplay -l 2>/dev/null | grep -i cs8409 || echo 'no CS8409 card')"
   echo "audio profile:     $(wpctl status 2>/dev/null | grep -oE 'Built-in Audio (Pro|Analog Stereo)' | sort -u | tr '\n' ' ')"
   echo "default sink:      $(pactl info 2>/dev/null | sed -n 's/^Default Sink: //p')"
